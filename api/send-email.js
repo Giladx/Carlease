@@ -3,7 +3,6 @@ const { Resend } = require('resend');
 const resend = new Resend(process.env.RESEND_API_KEY);
 
 const OWNER_EMAIL = 'UnitedAutolease@gmail.com';
-const CC_EMAIL = 'Ben@unitedautolease.com';
 // Set FROM_EMAIL in Vercel env vars once your domain is verified in Resend.
 // Until then, use: "United Auto Lease <onboarding@resend.dev>"
 const FROM_EMAIL = process.env.FROM_EMAIL || 'United Auto Lease <onboarding@resend.dev>';
@@ -89,7 +88,6 @@ module.exports = async function handler(req, res) {
         await resend.emails.send({
             from: FROM_EMAIL,
             to: [OWNER_EMAIL],
-            cc: [CC_EMAIL],
             replyTo: customerEmail || undefined,
             subject: subject,
             html: ownerHtml,
