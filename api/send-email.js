@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const { Resend } = require('resend');
 
 const DEFAULT_OWNER_EMAIL = 'UnitedAutolease@gmail.com';
@@ -11,20 +12,56 @@ const ALLOWED_ORIGINS = [
     'http://localhost:3000'
 ];
 
-// Simple in-memory rate limiter (resets on cold start, which is fine for serverless)
+// In-memory limiter: keep a reasonable network cap while giving each email address
+// its own retry budget. Invalid, bot, and configuration requests are not counted.
 const rateLimitMap = new Map();
 const RATE_LIMIT_WINDOW = 15 * 60 * 1000; // 15 minutes
-const RATE_LIMIT_MAX = 5; // max 5 requests per IP per window
+const RATE_LIMIT_IP_MAX = 20; // shared networks may have multiple legitimate applicants
+const RATE_LIMIT_EMAIL_MAX = 5; // max retries for the same applicant per window
 
-function isRateLimited(ip) {
+function isRateLimited(ip, email) {
     const now = Date.now();
-    const entry = rateLimitMap.get(ip);
-    if (!entry || now - entry.windowStart > RATE_LIMIT_WINDOW) {
-        rateLimitMap.set(ip, { windowStart: now, count: 1 });
-        return false;
+    const buckets = [
+        { key: `ip:${ip}`, max: RATE_LIMIT_IP_MAX }
+    ];
+
+    if (email) {
+        const emailHash = crypto.createHash('sha256').update(email.toLowerCase()).digest('hex');
+        buckets.push({ key: `email:${emailHash}`, max: RATE_LIMIT_EMAIL_MAX });
     }
-    entry.count++;
-    return entry.count > RATE_LIMIT_MAX;
+
+    const entries = buckets.map(bucket => ({
+        ...bucket,
+        entry: getRateLimitEntry(bucket.key, now)
+    }));
+    const limited = entries.find(({ entry, max }) => entry.count >= max);
+
+    if (limited) {
+        return {
+            limited: true,
+            retryAfterSeconds: Math.max(1, Math.ceil((limited.entry.windowStart + RATE_LIMIT_WINDOW - now) / 1000))
+        };
+    }
+
+    entries.forEach(({ entry }) => { entry.count++; });
+    return { limited: false };
+}
+
+function getRateLimitEntry(key, now) {
+    const current = rateLimitMap.get(key);
+    if (!current || now - current.windowStart >= RATE_LIMIT_WINDOW) {
+        if (rateLimitMap.size >= 1000) {
+            for (const [storedKey, storedEntry] of rateLimitMap) {
+                if (now - storedEntry.windowStart >= RATE_LIMIT_WINDOW) {
+                    rateLimitMap.delete(storedKey);
+                }
+            }
+        }
+        const fresh = { windowStart: now, count: 0 };
+        rateLimitMap.set(key, fresh);
+        return fresh;
+    }
+    return current;
 }
 
 module.exports = async function handler(req, res) {
@@ -37,12 +74,6 @@ module.exports = async function handler(req, res) {
 
     if (req.method === 'OPTIONS') return res.status(200).end();
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
-
-    // Rate limiting
-    const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || 'unknown';
-    if (isRateLimited(clientIp)) {
-        return res.status(429).json({ error: 'Too many requests. Please try again later.' });
-    }
 
     const {
         subject,
@@ -90,6 +121,23 @@ module.exports = async function handler(req, res) {
         return res.status(500).json({ error: 'Email sender is not configured' });
     }
 
+    const normalizedCustomerEmail = typeof customerEmail === 'string' ? customerEmail.trim() : '';
+    const validCustomerEmail = isValidEmail(normalizedCustomerEmail);
+    const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || 'unknown';
+    const rateLimit = isRateLimited(clientIp, validCustomerEmail ? normalizedCustomerEmail : '');
+    if (rateLimit.limited) {
+        res.setHeader('Retry-After', String(rateLimit.retryAfterSeconds));
+        console.warn('Form rejected by rate limiter', {
+            requestId,
+            retryAfterSeconds: rateLimit.retryAfterSeconds
+        });
+        return res.status(429).json({
+            error: 'Too many recent submissions. Please wait a few minutes and try again.',
+            requestId,
+            retryAfterSeconds: rateLimit.retryAfterSeconds
+        });
+    }
+
     const resend = new Resend(process.env.RESEND_API_KEY);
 
     // Build base64 attachments for Resend
@@ -100,13 +148,11 @@ module.exports = async function handler(req, res) {
     const ownerHtml = buildOwnerEmail(formType, customerName, customerEmail, customerMessage, fields);
     const confirmHtml = buildConfirmEmail(customerName, formType);
 
-    const validCustomerEmail = isValidEmail(customerEmail);
-
     // Email to owner. Do not proceed silently when Resend returns an API error.
     const ownerResult = await sendWithResend(resend, {
             from: FROM_EMAIL,
             to: OWNER_EMAILS,
-            replyTo: validCustomerEmail ? customerEmail : undefined,
+            replyTo: validCustomerEmail ? normalizedCustomerEmail : undefined,
             subject: subject,
             html: ownerHtml,
             attachments: resendAttachments
@@ -123,10 +169,10 @@ module.exports = async function handler(req, res) {
     // owner, so a confirmation failure must not make the customer retry and create
     // duplicate applications.
     let confirmationSent = false;
-    if (customerEmail && validCustomerEmail) {
+    if (normalizedCustomerEmail && validCustomerEmail) {
         const confirmationResult = await sendWithResend(resend, {
                 from: FROM_EMAIL,
-                to: [customerEmail],
+                to: [normalizedCustomerEmail],
                 subject: `We received your ${formType} – United Auto Lease`,
                 html: confirmHtml
             }, { requestId, kind: 'customer' });
@@ -138,7 +184,7 @@ module.exports = async function handler(req, res) {
                 ownerEmailId: ownerResult.id
             });
         }
-    } else if (customerEmail) {
+    } else if (normalizedCustomerEmail) {
         console.warn('Customer confirmation skipped because the submitted email is invalid', { requestId });
     }
 
