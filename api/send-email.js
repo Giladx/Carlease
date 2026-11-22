@@ -1,11 +1,9 @@
 const { Resend } = require('resend');
 
-const resend = new Resend(process.env.RESEND_API_KEY);
-
-const OWNER_EMAIL = 'UnitedAutolease@gmail.com';
-// Set FROM_EMAIL in Vercel env vars once your domain is verified in Resend.
-// Until then, use: "United Auto Lease <onboarding@resend.dev>"
-const FROM_EMAIL = process.env.FROM_EMAIL || 'United Auto Lease <onboarding@resend.dev>';
+const DEFAULT_OWNER_EMAIL = 'UnitedAutolease@gmail.com';
+const OWNER_EMAILS = parseEmailList(process.env.OWNER_EMAILS || process.env.OWNER_EMAIL || DEFAULT_OWNER_EMAIL);
+// This must be a sender address on a verified Resend domain in production.
+const FROM_EMAIL = process.env.RESEND_FROM_EMAIL || process.env.FROM_EMAIL || '';
 
 const ALLOWED_ORIGINS = [
     'https://unitedautolease.com',
@@ -30,6 +28,7 @@ function isRateLimited(ip) {
 }
 
 module.exports = async function handler(req, res) {
+    const requestId = req.headers['x-vercel-id'] || `form-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const origin = req.headers.origin || '';
     const allowedOrigin = ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0];
     res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
@@ -59,21 +58,39 @@ module.exports = async function handler(req, res) {
 
     // Honeypot check: if the hidden field has a value, it's a bot
     if (_honeypot) {
-        // Silently accept so bots think it worked
-        return res.status(200).json({ success: true });
+        console.warn('Form rejected by honeypot', { requestId });
+        return res.status(400).json({ error: 'Submission could not be verified', requestId });
     }
 
-    // Time-based check: reject if form was submitted in less than 3 seconds
+    // Do not report success when a submission is blocked by the anti-spam check.
     if (_formLoadedAt) {
         const elapsed = Date.now() - Number(_formLoadedAt);
         if (elapsed < 3000) {
-            return res.status(200).json({ success: true });
+            console.warn('Form rejected by submission-speed check', { requestId });
+            return res.status(400).json({ error: 'Please take a moment and submit the form again', requestId });
         }
     }
 
     if (!subject || !formType) {
         return res.status(400).json({ error: 'Missing required fields' });
     }
+
+    if (!process.env.RESEND_API_KEY) {
+        console.error('Email configuration error: RESEND_API_KEY is not set');
+        return res.status(500).json({ error: 'Email service is not configured' });
+    }
+
+    if (!OWNER_EMAILS.length) {
+        console.error('Email configuration error: no owner recipient configured');
+        return res.status(500).json({ error: 'Application recipient is not configured' });
+    }
+
+    if (!FROM_EMAIL) {
+        console.error('Email configuration error: FROM_EMAIL is not set');
+        return res.status(500).json({ error: 'Email sender is not configured' });
+    }
+
+    const resend = new Resend(process.env.RESEND_API_KEY);
 
     // Build base64 attachments for Resend
     const resendAttachments = attachments
@@ -83,33 +100,98 @@ module.exports = async function handler(req, res) {
     const ownerHtml = buildOwnerEmail(formType, customerName, customerEmail, customerMessage, fields);
     const confirmHtml = buildConfirmEmail(customerName, formType);
 
-    try {
-        // Email to owner
-        await resend.emails.send({
+    const validCustomerEmail = isValidEmail(customerEmail);
+
+    // Email to owner. Do not proceed silently when Resend returns an API error.
+    const ownerResult = await sendWithResend(resend, {
             from: FROM_EMAIL,
-            to: [OWNER_EMAIL],
-            replyTo: customerEmail || undefined,
+            to: OWNER_EMAILS,
+            replyTo: validCustomerEmail ? customerEmail : undefined,
             subject: subject,
             html: ownerHtml,
             attachments: resendAttachments
-        });
+        }, { requestId, kind: 'owner' });
 
-        // Confirmation email to customer
-        if (customerEmail) {
-            await resend.emails.send({
+    if (!ownerResult.ok) {
+        return res.status(502).json({
+            error: 'Application could not be delivered to the leasing team',
+            requestId
+        });
+    }
+
+    // Confirmation email to customer. The application is already delivered to the
+    // owner, so a confirmation failure must not make the customer retry and create
+    // duplicate applications.
+    let confirmationSent = false;
+    if (customerEmail && validCustomerEmail) {
+        const confirmationResult = await sendWithResend(resend, {
                 from: FROM_EMAIL,
                 to: [customerEmail],
                 subject: `We received your ${formType} – United Auto Lease`,
                 html: confirmHtml
+            }, { requestId, kind: 'customer' });
+
+        confirmationSent = confirmationResult.ok;
+        if (!confirmationResult.ok) {
+            console.warn('Application owner notification succeeded but customer confirmation failed', {
+                requestId,
+                ownerEmailId: ownerResult.id
             });
         }
-
-        return res.status(200).json({ success: true });
-    } catch (err) {
-        console.error('Resend error:', err);
-        return res.status(500).json({ error: 'Failed to send email', detail: err.message });
+    } else if (customerEmail) {
+        console.warn('Customer confirmation skipped because the submitted email is invalid', { requestId });
     }
+
+    return res.status(200).json({
+        success: true,
+        ownerNotificationSent: true,
+        confirmationSent,
+        requestId
+    });
 };
+
+async function sendWithResend(resend, payload, { requestId, kind }) {
+    try {
+        const result = await resend.emails.send(payload);
+        if (result?.error) {
+            const details = getResendErrorDetails(result.error);
+            console.error('Resend rejected email', { requestId, kind, ...details });
+            return { ok: false, ...details };
+        }
+
+        const id = result?.data?.id;
+        if (!id) {
+            console.error('Resend returned no email ID', { requestId, kind });
+            return { ok: false, name: 'missing_email_id', message: 'Resend returned no email ID' };
+        }
+
+        console.info('Resend accepted email', { requestId, kind, emailId: id });
+        return { ok: true, id };
+    } catch (error) {
+        const details = getResendErrorDetails(error);
+        console.error('Resend request failed', { requestId, kind, ...details });
+        return { ok: false, ...details };
+    }
+}
+
+function getResendErrorDetails(error) {
+    return {
+        name: error?.name || 'resend_error',
+        message: error?.message || error?.error || String(error),
+        statusCode: error?.statusCode
+    };
+}
+
+function isValidEmail(value) {
+    return typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
+}
+
+function parseEmailList(value) {
+    return String(value || '')
+        .split(',')
+        .map(email => email.trim())
+        .filter(Boolean);
+}
 
 function buildOwnerEmail(formType, customerName, customerEmail, customerMessage, fields) {
     const rows = Object.entries(fields || {})
