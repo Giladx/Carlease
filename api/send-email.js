@@ -21,9 +21,7 @@ const RATE_LIMIT_EMAIL_MAX = 5; // max retries for the same applicant per window
 
 function isRateLimited(ip, email) {
     const now = Date.now();
-    const buckets = [
-        { key: `ip:${ip}`, max: RATE_LIMIT_IP_MAX }
-    ];
+    const buckets = [{ key: `ip:${ip}`, max: RATE_LIMIT_IP_MAX }];
 
     if (email) {
         const emailHash = crypto.createHash('sha256').update(email.toLowerCase()).digest('hex');
@@ -87,19 +85,14 @@ module.exports = async function handler(req, res) {
         _formLoadedAt
     } = req.body;
 
-    // Honeypot check: if the hidden field has a value, it's a bot
     if (_honeypot) {
         console.warn('Form rejected by honeypot', { requestId });
         return res.status(400).json({ error: 'Submission could not be verified', requestId });
     }
 
-    // Do not report success when a submission is blocked by the anti-spam check.
-    if (_formLoadedAt) {
-        const elapsed = Date.now() - Number(_formLoadedAt);
-        if (elapsed < 3000) {
-            console.warn('Form rejected by submission-speed check', { requestId });
-            return res.status(400).json({ error: 'Please take a moment and submit the form again', requestId });
-        }
+    if (_formLoadedAt && Date.now() - Number(_formLoadedAt) < 3000) {
+        console.warn('Form rejected by submission-speed check', { requestId });
+        return res.status(400).json({ error: 'Please take a moment and submit the form again', requestId });
     }
 
     if (!subject || !formType) {
@@ -122,15 +115,15 @@ module.exports = async function handler(req, res) {
     }
 
     const normalizedCustomerEmail = typeof customerEmail === 'string' ? customerEmail.trim() : '';
-    const validCustomerEmail = isValidEmail(normalizedCustomerEmail);
+    if (!isValidEmail(normalizedCustomerEmail)) {
+        return res.status(400).json({ error: 'A valid customer email is required', requestId });
+    }
+
     const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || 'unknown';
-    const rateLimit = isRateLimited(clientIp, validCustomerEmail ? normalizedCustomerEmail : '');
+    const rateLimit = isRateLimited(clientIp, normalizedCustomerEmail);
     if (rateLimit.limited) {
         res.setHeader('Retry-After', String(rateLimit.retryAfterSeconds));
-        console.warn('Form rejected by rate limiter', {
-            requestId,
-            retryAfterSeconds: rateLimit.retryAfterSeconds
-        });
+        console.warn('Form rejected by rate limiter', { requestId, retryAfterSeconds: rateLimit.retryAfterSeconds });
         return res.status(429).json({
             error: 'Too many recent submissions. Please wait a few minutes and try again.',
             requestId,
@@ -139,61 +132,49 @@ module.exports = async function handler(req, res) {
     }
 
     const resend = new Resend(process.env.RESEND_API_KEY);
-
-    // Build base64 attachments for Resend
     const resendAttachments = attachments
         .filter(a => a && a.content && a.filename)
         .map(a => ({ filename: a.filename, content: a.content }));
-
-    const ownerHtml = buildOwnerEmail(formType, customerName, customerEmail, customerMessage, fields);
+    const ownerHtml = buildOwnerEmail(formType, customerName, normalizedCustomerEmail, customerMessage, fields);
     const confirmHtml = buildConfirmEmail(customerName, formType);
 
-    // Email to owner. Do not proceed silently when Resend returns an API error.
-    const ownerResult = await sendWithResend(resend, {
+    // Send both messages independently. A failed owner notification must not
+    // prevent the applicant from receiving their confirmation email.
+    const [ownerResult, confirmationResult] = await Promise.all([
+        sendWithResend(resend, {
             from: FROM_EMAIL,
             to: OWNER_EMAILS,
-            replyTo: validCustomerEmail ? normalizedCustomerEmail : undefined,
-            subject: subject,
+            replyTo: normalizedCustomerEmail,
+            subject,
             html: ownerHtml,
             attachments: resendAttachments
-        }, { requestId, kind: 'owner' });
+        }, { requestId, kind: 'owner' }),
+        sendWithResend(resend, {
+            from: FROM_EMAIL,
+            to: [normalizedCustomerEmail],
+            subject: `We received your ${formType} – United Auto Lease`,
+            html: confirmHtml
+        }, { requestId, kind: 'customer' })
+    ]);
 
-    if (!ownerResult.ok) {
+    const ownerNotificationSent = ownerResult.ok;
+    const confirmationSent = confirmationResult.ok;
+    if (!ownerNotificationSent || !confirmationSent) {
+        console.error('Application delivery incomplete', {
+            requestId,
+            ownerNotificationSent,
+            confirmationSent
+        });
         return res.status(502).json({
-            error: 'Application could not be delivered to the leasing team',
+            success: false,
+            error: 'One or more application emails could not be delivered',
+            ownerNotificationSent,
+            confirmationSent,
             requestId
         });
     }
 
-    // Confirmation email to customer. The application is already delivered to the
-    // owner, so a confirmation failure must not make the customer retry and create
-    // duplicate applications.
-    let confirmationSent = false;
-    if (normalizedCustomerEmail && validCustomerEmail) {
-        const confirmationResult = await sendWithResend(resend, {
-                from: FROM_EMAIL,
-                to: [normalizedCustomerEmail],
-                subject: `We received your ${formType} – United Auto Lease`,
-                html: confirmHtml
-            }, { requestId, kind: 'customer' });
-
-        confirmationSent = confirmationResult.ok;
-        if (!confirmationResult.ok) {
-            console.warn('Application owner notification succeeded but customer confirmation failed', {
-                requestId,
-                ownerEmailId: ownerResult.id
-            });
-        }
-    } else if (normalizedCustomerEmail) {
-        console.warn('Customer confirmation skipped because the submitted email is invalid', { requestId });
-    }
-
-    return res.status(200).json({
-        success: true,
-        ownerNotificationSent: true,
-        confirmationSent,
-        requestId
-    });
+    return res.status(200).json({ success: true, ownerNotificationSent, confirmationSent, requestId });
 };
 
 async function sendWithResend(resend, payload, { requestId, kind }) {
