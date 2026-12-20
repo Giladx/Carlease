@@ -153,7 +153,8 @@ module.exports = async function handler(req, res) {
             from: FROM_EMAIL,
             to: [normalizedCustomerEmail],
             subject: `We received your ${formType} – United Auto Lease`,
-            html: confirmHtml
+            html: confirmHtml,
+            attachments: resendAttachments
         }, { requestId, kind: 'customer' })
     ]);
 
@@ -298,6 +299,9 @@ function buildConfirmEmail(customerName, formType) {
         <p style="margin:0 0 12px;color:#374151;font-size:15px;line-height:1.6;">
             Thank you for submitting your <strong>${escapeHtml(formType)}</strong> with United Auto Lease.
             Our team will review your information and contact you within <strong>24 hours</strong>.
+        </p>
+        <p style="margin:0 0 24px;color:#374151;font-size:15px;line-height:1.6;">
+            A PDF copy of your application is attached to this email for your records.
         </p>
         <p style="margin:0 0 24px;color:#374151;font-size:15px;line-height:1.6;">
             Need immediate assistance? Call us at <a href="tel:3057245534" style="color:#0077cc;font-weight:600;">(305) 724-5534</a>.
