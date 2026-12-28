@@ -260,10 +260,10 @@ async function handleJointApplication(e) {
 // PROCESS APPLICATION
 // ============================================
 async function processApplication(formData) {
-    // Generate PDF
-    const generatedPdf = generatePDF(formData);
-    
     try {
+        // Generate the PDF inside the handled path so a client-side PDF error
+        // cannot leave the form hanging without an actionable message.
+        const generatedPdf = generatePDF(formData);
         await sendEmail(formData, generatedPdf);
         showSuccessModal();
     } catch (error) {

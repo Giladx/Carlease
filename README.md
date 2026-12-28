@@ -1,5 +1,17 @@
 # United Auto Lease - Professional Leasing Website
 
+## Email Delivery Configuration
+
+Credit applications, quote requests, leasing inquiries, and end-lease submissions use `api/send-email.js` with Resend.
+
+Required deployment environment variables:
+
+- `RESEND_API_KEY` - Resend API key.
+- `OWNER_EMAILS` - comma-separated internal recipient inboxes for submitted forms. Default: `UnitedAutolease@gmail.com`.
+- `FROM_EMAIL` - sender on a domain verified in Resend. Production now fails clearly if this is missing; do not use `onboarding@resend.dev` for customer traffic.
+
+Do not set `OWNER_EMAILS` to `sales@unitedautolease.com` or `ben@unitedautolease.com` until `unitedautolease.com` has working MX records. As checked on May 21, 2026, `unitedautolease.com` has no MX record, so mailboxes on that domain cannot receive email.
+
 ## 🚀 Latest Updates (February 17, 2026)
 
 ### ✅ **Version 4.8.1: MOBILE NAVIGATION FIXED!** 📱
