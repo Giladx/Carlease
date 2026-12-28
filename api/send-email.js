@@ -1,11 +1,10 @@
+const crypto = require('node:crypto');
 const { Resend } = require('resend');
 
-const resend = new Resend(process.env.RESEND_API_KEY);
-
-const OWNER_EMAIL = 'UnitedAutolease@gmail.com';
-// Set FROM_EMAIL in Vercel env vars once your domain is verified in Resend.
-// Until then, use: "United Auto Lease <onboarding@resend.dev>"
-const FROM_EMAIL = process.env.FROM_EMAIL || 'United Auto Lease <onboarding@resend.dev>';
+const DEFAULT_OWNER_EMAIL = 'UnitedAutolease@gmail.com';
+const OWNER_EMAILS = parseEmailList(process.env.OWNER_EMAILS || process.env.OWNER_EMAIL || DEFAULT_OWNER_EMAIL);
+// This must be a sender address on a verified Resend domain in production.
+const FROM_EMAIL = process.env.RESEND_FROM_EMAIL || process.env.FROM_EMAIL || '';
 
 const ALLOWED_ORIGINS = [
     'https://unitedautolease.com',
@@ -13,23 +12,58 @@ const ALLOWED_ORIGINS = [
     'http://localhost:3000'
 ];
 
-// Simple in-memory rate limiter (resets on cold start, which is fine for serverless)
+// In-memory limiter: keep a reasonable network cap while giving each email address
+// its own retry budget. Invalid, bot, and configuration requests are not counted.
 const rateLimitMap = new Map();
 const RATE_LIMIT_WINDOW = 15 * 60 * 1000; // 15 minutes
-const RATE_LIMIT_MAX = 5; // max 5 requests per IP per window
+const RATE_LIMIT_IP_MAX = 20; // shared networks may have multiple legitimate applicants
+const RATE_LIMIT_EMAIL_MAX = 5; // max retries for the same applicant per window
 
-function isRateLimited(ip) {
+function isRateLimited(ip, email) {
     const now = Date.now();
-    const entry = rateLimitMap.get(ip);
-    if (!entry || now - entry.windowStart > RATE_LIMIT_WINDOW) {
-        rateLimitMap.set(ip, { windowStart: now, count: 1 });
-        return false;
+    const buckets = [{ key: `ip:${ip}`, max: RATE_LIMIT_IP_MAX }];
+
+    if (email) {
+        const emailHash = crypto.createHash('sha256').update(email.toLowerCase()).digest('hex');
+        buckets.push({ key: `email:${emailHash}`, max: RATE_LIMIT_EMAIL_MAX });
     }
-    entry.count++;
-    return entry.count > RATE_LIMIT_MAX;
+
+    const entries = buckets.map(bucket => ({
+        ...bucket,
+        entry: getRateLimitEntry(bucket.key, now)
+    }));
+    const limited = entries.find(({ entry, max }) => entry.count >= max);
+
+    if (limited) {
+        return {
+            limited: true,
+            retryAfterSeconds: Math.max(1, Math.ceil((limited.entry.windowStart + RATE_LIMIT_WINDOW - now) / 1000))
+        };
+    }
+
+    entries.forEach(({ entry }) => { entry.count++; });
+    return { limited: false };
+}
+
+function getRateLimitEntry(key, now) {
+    const current = rateLimitMap.get(key);
+    if (!current || now - current.windowStart >= RATE_LIMIT_WINDOW) {
+        if (rateLimitMap.size >= 1000) {
+            for (const [storedKey, storedEntry] of rateLimitMap) {
+                if (now - storedEntry.windowStart >= RATE_LIMIT_WINDOW) {
+                    rateLimitMap.delete(storedKey);
+                }
+            }
+        }
+        const fresh = { windowStart: now, count: 0 };
+        rateLimitMap.set(key, fresh);
+        return fresh;
+    }
+    return current;
 }
 
 module.exports = async function handler(req, res) {
+    const requestId = req.headers['x-vercel-id'] || `form-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const origin = req.headers.origin || '';
     const allowedOrigin = ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0];
     res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
@@ -38,12 +72,6 @@ module.exports = async function handler(req, res) {
 
     if (req.method === 'OPTIONS') return res.status(200).end();
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
-
-    // Rate limiting
-    const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || 'unknown';
-    if (isRateLimited(clientIp)) {
-        return res.status(429).json({ error: 'Too many requests. Please try again later.' });
-    }
 
     const {
         subject,
@@ -57,59 +85,141 @@ module.exports = async function handler(req, res) {
         _formLoadedAt
     } = req.body;
 
-    // Honeypot check: if the hidden field has a value, it's a bot
     if (_honeypot) {
-        // Silently accept so bots think it worked
-        return res.status(200).json({ success: true });
+        console.warn('Form rejected by honeypot', { requestId });
+        return res.status(400).json({ error: 'Submission could not be verified', requestId });
     }
 
-    // Time-based check: reject if form was submitted in less than 3 seconds
-    if (_formLoadedAt) {
-        const elapsed = Date.now() - Number(_formLoadedAt);
-        if (elapsed < 3000) {
-            return res.status(200).json({ success: true });
-        }
+    if (_formLoadedAt && Date.now() - Number(_formLoadedAt) < 3000) {
+        console.warn('Form rejected by submission-speed check', { requestId });
+        return res.status(400).json({ error: 'Please take a moment and submit the form again', requestId });
     }
 
     if (!subject || !formType) {
         return res.status(400).json({ error: 'Missing required fields' });
     }
 
-    // Build base64 attachments for Resend
+    if (!process.env.RESEND_API_KEY) {
+        console.error('Email configuration error: RESEND_API_KEY is not set');
+        return res.status(500).json({ error: 'Email service is not configured' });
+    }
+
+    if (!OWNER_EMAILS.length) {
+        console.error('Email configuration error: no owner recipient configured');
+        return res.status(500).json({ error: 'Application recipient is not configured' });
+    }
+
+    if (!FROM_EMAIL) {
+        console.error('Email configuration error: FROM_EMAIL is not set');
+        return res.status(500).json({ error: 'Email sender is not configured' });
+    }
+
+    const normalizedCustomerEmail = typeof customerEmail === 'string' ? customerEmail.trim() : '';
+    if (!isValidEmail(normalizedCustomerEmail)) {
+        return res.status(400).json({ error: 'A valid customer email is required', requestId });
+    }
+
+    const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || 'unknown';
+    const rateLimit = isRateLimited(clientIp, normalizedCustomerEmail);
+    if (rateLimit.limited) {
+        res.setHeader('Retry-After', String(rateLimit.retryAfterSeconds));
+        console.warn('Form rejected by rate limiter', { requestId, retryAfterSeconds: rateLimit.retryAfterSeconds });
+        return res.status(429).json({
+            error: 'Too many recent submissions. Please wait a few minutes and try again.',
+            requestId,
+            retryAfterSeconds: rateLimit.retryAfterSeconds
+        });
+    }
+
+    const resend = new Resend(process.env.RESEND_API_KEY);
     const resendAttachments = attachments
         .filter(a => a && a.content && a.filename)
         .map(a => ({ filename: a.filename, content: a.content }));
-
-    const ownerHtml = buildOwnerEmail(formType, customerName, customerEmail, customerMessage, fields);
+    const ownerHtml = buildOwnerEmail(formType, customerName, normalizedCustomerEmail, customerMessage, fields);
     const confirmHtml = buildConfirmEmail(customerName, formType);
 
-    try {
-        // Email to owner
-        await resend.emails.send({
+    // Send both messages independently. A failed owner notification must not
+    // prevent the applicant from receiving their confirmation email.
+    const [ownerResult, confirmationResult] = await Promise.all([
+        sendWithResend(resend, {
             from: FROM_EMAIL,
-            to: [OWNER_EMAIL],
-            replyTo: customerEmail || undefined,
-            subject: subject,
+            to: OWNER_EMAILS,
+            replyTo: normalizedCustomerEmail,
+            subject,
             html: ownerHtml,
             attachments: resendAttachments
-        });
+        }, { requestId, kind: 'owner' }),
+        sendWithResend(resend, {
+            from: FROM_EMAIL,
+            to: [normalizedCustomerEmail],
+            subject: `We received your ${formType} – United Auto Lease`,
+            html: confirmHtml,
+            attachments: resendAttachments
+        }, { requestId, kind: 'customer' })
+    ]);
 
-        // Confirmation email to customer
-        if (customerEmail) {
-            await resend.emails.send({
-                from: FROM_EMAIL,
-                to: [customerEmail],
-                subject: `We received your ${formType} – United Auto Lease`,
-                html: confirmHtml
-            });
+    const ownerNotificationSent = ownerResult.ok;
+    const confirmationSent = confirmationResult.ok;
+    if (!ownerNotificationSent || !confirmationSent) {
+        console.error('Application delivery incomplete', {
+            requestId,
+            ownerNotificationSent,
+            confirmationSent
+        });
+        return res.status(502).json({
+            success: false,
+            error: 'One or more application emails could not be delivered',
+            ownerNotificationSent,
+            confirmationSent,
+            requestId
+        });
+    }
+
+    return res.status(200).json({ success: true, ownerNotificationSent, confirmationSent, requestId });
+};
+
+async function sendWithResend(resend, payload, { requestId, kind }) {
+    try {
+        const result = await resend.emails.send(payload);
+        if (result?.error) {
+            const details = getResendErrorDetails(result.error);
+            console.error('Resend rejected email', { requestId, kind, ...details });
+            return { ok: false, ...details };
         }
 
-        return res.status(200).json({ success: true });
-    } catch (err) {
-        console.error('Resend error:', err);
-        return res.status(500).json({ error: 'Failed to send email', detail: err.message });
+        const id = result?.data?.id;
+        if (!id) {
+            console.error('Resend returned no email ID', { requestId, kind });
+            return { ok: false, name: 'missing_email_id', message: 'Resend returned no email ID' };
+        }
+
+        console.info('Resend accepted email', { requestId, kind, emailId: id });
+        return { ok: true, id };
+    } catch (error) {
+        const details = getResendErrorDetails(error);
+        console.error('Resend request failed', { requestId, kind, ...details });
+        return { ok: false, ...details };
     }
-};
+}
+
+function getResendErrorDetails(error) {
+    return {
+        name: error?.name || 'resend_error',
+        message: error?.message || error?.error || String(error),
+        statusCode: error?.statusCode
+    };
+}
+
+function isValidEmail(value) {
+    return typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
+}
+
+function parseEmailList(value) {
+    return String(value || '')
+        .split(',')
+        .map(email => email.trim())
+        .filter(Boolean);
+}
 
 function buildOwnerEmail(formType, customerName, customerEmail, customerMessage, fields) {
     const rows = Object.entries(fields || {})
@@ -189,6 +299,9 @@ function buildConfirmEmail(customerName, formType) {
         <p style="margin:0 0 12px;color:#374151;font-size:15px;line-height:1.6;">
             Thank you for submitting your <strong>${escapeHtml(formType)}</strong> with United Auto Lease.
             Our team will review your information and contact you within <strong>24 hours</strong>.
+        </p>
+        <p style="margin:0 0 24px;color:#374151;font-size:15px;line-height:1.6;">
+            A PDF copy of your application is attached to this email for your records.
         </p>
         <p style="margin:0 0 24px;color:#374151;font-size:15px;line-height:1.6;">
             Need immediate assistance? Call us at <a href="tel:3057245534" style="color:#0077cc;font-weight:600;">(305) 724-5534</a>.
