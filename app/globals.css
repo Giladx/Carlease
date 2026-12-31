@@ -85,7 +85,7 @@ img { max-width: 100%; display: block; }
 .benefit-card .icon { color: var(--gold); font-size: 1.5rem; }
 .media-grid { grid-template-columns: repeat(3, 1fr); }
 .media-card { overflow: hidden; background: #fff; border: 1px solid rgba(255,255,255,.11); }
-.media-card img { width: 100%; height: 190px; object-fit: cover; }
+.media-card img { width: 100%; height: 190px; object-fit: contain; background: #f3f5f6; }
 .media-card-body { padding: 22px; }
 .media-card h3 { margin: 0 0 8px; font-size: 1.2rem; }
 .media-card p { margin: 0 0 18px; color: var(--muted); font-size: .9rem; }
