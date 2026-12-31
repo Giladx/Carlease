@@ -74,7 +74,6 @@ img { max-width: 100%; display: block; }
 .steps-grid, .benefits-grid, .media-grid, .testimonial-grid { display: grid; gap: 18px; }
 .steps-grid { grid-template-columns: repeat(3, 1fr); }
 .step-card { min-height: 260px; padding: 28px; background: #fff; border: 1px solid var(--line); }
-.step-card:nth-child(2) { transform: translateY(24px); }
 .step-mark { color: var(--cyan-deep); font-size: 2.3rem; font-weight: 700; }
 .step-card h3, .benefit-card h3 { margin: 22px 0 8px; font-size: 1.25rem; }
 .step-card p, .benefit-card p { margin: 0; color: var(--muted); }
